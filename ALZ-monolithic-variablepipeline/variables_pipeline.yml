@@ -1,0 +1,267 @@
+########################################################
+# Azure DevOps CI/CD Pipeline
+# Purpose:
+# Automate Terraform Infrastructure validation,
+# security scanning, cost analysis, planning and deployment.
+#
+# Deployment Strategy:
+# Feature Branch : Validation and Terraform Plan
+# Main Branch    : Validation, Plan, Approval and Apply
+########################################################
+
+# Agent Pool:
+# Specifies the self-hosted agent pool used to execute
+# Terraform and security scanning tasks.
+pool: ALZ
+########################################################
+# PIPELINE VARIABLES
+# Centralized configuration used across pipeline stages.
+########################################################
+variables:
+  # Directory containing Terraform configuration files
+  terraformWorkingDirectory: '$(System.DefaultWorkingDirectory)/environment/dev'
+
+  # Azure service connection used for authentication
+  azureServiceConnection: 'serviceconnection_appreg'
+
+  # Azure Storage backend configuration for remote Terraform state
+  Backend_Resource_Group: 'tfstate-rg'
+  Backend_Storage_Account: 'tfstatesa16dec'
+  Backend_Container_Name: 'tfstate-blob'
+  Backend_Key: 'dev.terraform.tfstate'
+########################################################
+# PIPELINE TRIGGERS
+# Pipeline executes automatically when changes are pushed
+# to feature branches or the main branch.
+#
+# Feature Branch : Validate and generate Terraform Plan
+# Main Branch    : Validate, Plan, Approval and Apply
+########################################################
+trigger:
+  - feature/*
+  - main
+stages:
+########################################################
+# STAGE 1: INFRASTRUCTURE SECURITY AND COST ANALYSIS
+#
+# Purpose:
+# Perform infrastructure code quality checks,
+# security scanning and cloud cost estimation.
+#
+# Tools:
+# TFLint    : Terraform code quality and linting
+# tfsec     : Infrastructure security vulnerability scanning
+# Infracost : Estimated infrastructure deployment cost
+########################################################
+  - stage: Infrastructure_Security_Cost_Analysis
+    displayName: 'Infrastructure Security Scanning and Cost Analysis'
+    jobs:
+      - job: Security_Scans_Job
+        displayName: 'Security scanning of Infra Code'
+        steps:
+# Initialize TFLint rules and scan Terraform configuration
+        - task: PowerShell@2
+          displayName: TFLinting
+          inputs:
+            targetType: 'inline'
+            script: |
+              tflint --init
+              tflint
+            workingDirectory: '$(terraformWorkingDirectory)' 
+# Scan Terraform code for security misconfigurations
+        - task: PowerShell@2
+          displayName: TFSec scanning
+          inputs:
+            targetType: 'inline'
+            script: 'tfsec .'
+            workingDirectory: '$(terraformWorkingDirectory)'
+# Estimate the expected cloud infrastructure cost
+        - task: PowerShell@2
+          displayName: Cost Analysis
+          inputs:
+            targetType: 'inline'
+            script: 'infracost breakdown --path "$(terraformWorkingDirectory)"'
+          env:
+            INFRACOST_CLI_AUTHENTICATION_TOKEN: $(INFRACOST_CLI_AUTHENTICATION_TOKEN)
+########################################################
+# STAGE 2: TERRAFORM CODE VALIDATION
+#
+# Purpose:
+# Check Terraform formatting, initialize the backend
+# and validate the Terraform configuration.
+#
+# Execution Order:
+# 1. Terraform Format
+# 2. Terraform Init
+# 3. Terraform Validate
+########################################################
+  - stage: Terraform_INIT_FMT_Validate
+    displayName: 'Terraform Init FMT & Validate'
+    jobs:
+      - job: IFV_Job
+        displayName: 'Init & FMT & Validate'
+        steps:
+# Check Terraform formatting without modifying source files
+         - task: TerraformTask@5
+           inputs:
+            provider: 'azurerm'
+            command: 'custom'
+            workingDirectory: '$(terraformWorkingDirectory)'
+            outputTo: 'console'
+            customCommand: 'fmt'
+            commandOptions: '-check -recursive'
+            environmentServiceNameAzureRM: '$(azureServiceConnection)'
+# Initialize Terraform providers and remote state backend
+         - task: TerraformTask@5
+           displayName: Terraform Init
+           inputs:
+            provider: 'azurerm'
+            command: 'init'
+            workingDirectory: '$(terraformWorkingDirectory)'
+            backendServiceArm: '$(azureServiceConnection)'
+            backendAzureRmResourceGroupName: '$(Backend_Resource_Group)'
+            backendAzureRmStorageAccountName: '$(Backend_Storage_Account)'
+            backendAzureRmContainerName: '$(Backend_Container_Name)'
+            backendAzureRmKey: '$(Backend_Key)'
+# Validate Terraform configuration for syntax and consistency
+         - task: TerraformTask@5
+           displayName: Terraform Validate
+           inputs:
+            provider: 'azurerm'
+            command: 'validate'
+            workingDirectory: '$(terraformWorkingDirectory)'
+########################################################
+# STAGE 3: TERRAFORM EXECUTION PLAN
+#
+# Purpose:
+# Generate a Terraform execution plan to identify
+# the infrastructure changes before deployment.
+#
+# The generated plan is saved as an artifact so that
+# the same reviewed plan can be used during deployment.
+########################################################
+  - stage: Terraform_Plan
+    displayName: 'Terraform Execution Plan'
+    dependsOn: 
+      - Terraform_INIT_FMT_Validate
+    condition: succeeded()
+    jobs:
+      - job: Terraform_Plan_Job
+        displayName: 'Generate Terraform Execution Plan'
+        steps:
+# Initialize Terraform backend in the planning job
+        - task: TerraformTask@5
+          displayName: 'Initialize Terraform Backend'
+          inputs:
+            provider: 'azurerm'
+            command: 'init'
+            workingDirectory: '$(terraformWorkingDirectory)'
+            backendServiceArm: '$(azureServiceConnection)'
+            backendAzureRmResourceGroupName: '$(Backend_Resource_Group)'
+            backendAzureRmStorageAccountName: '$(Backend_Storage_Account)'
+            backendAzureRmContainerName: '$(Backend_Container_Name)'
+            backendAzureRmKey: '$(Backend_Key)'
+# Generate and save Terraform execution plan
+        - task: TerraformTask@5
+          displayName: 'Generate Terraform Plan'
+          inputs:
+            provider: 'azurerm'
+            command: 'plan'
+            workingDirectory: '$(terraformWorkingDirectory)'
+            commandOptions: '-out=tfplan'
+            environmentServiceNameAzureRM: '$(azureServiceConnection)'
+# Copy the generated plan into the artifact staging directory
+        - task: PowerShell@2
+          displayName: 'Stage Terraform Plan Artifact'
+          inputs:
+            targetType: 'inline'
+            script: |
+              New-Item -ItemType Directory -Force -Path "$(Build.ArtifactStagingDirectory)/terraform-plan"
+              Copy-Item "$(terraformWorkingDirectory)/tfplan" "$(Build.ArtifactStagingDirectory)/terraform-plan/tfplan"
+# Publish the Terraform plan for use in the deployment stage        
+        - task: PublishPipelineArtifact@1
+          displayName: 'Publish Terraform Plan Artifact'
+          inputs:
+            targetPath: '$(Build.ArtifactStagingDirectory)/terraform-plan'
+            artifact: 'terraform-plan'
+            publishLocation: 'pipeline'
+########################################################
+# STAGE 4: MANUAL DEPLOYMENT APPROVAL
+#
+# Purpose:
+# Introduce a manual approval gate before infrastructure
+# deployment to the Azure environment.
+#
+# This stage executes only for the main branch.
+# Deployment proceeds only after approval.
+########################################################
+  - stage: Terraform_Manual_Approval
+    displayName: 'Terraform Manual Approval'
+    dependsOn: Terraform_Plan
+    condition: and(succeeded(),eq(variables['Build.SourceBranch'],'refs/heads/main'))
+    jobs:
+      - job: Terraform_Manual_Validation_Job
+        pool: server
+        displayName: 'Wait for Deployment Approval'
+        timeoutInMinutes: 1440
+        steps:
+        - task: ManualValidation@1
+          displayName: Approve Terraform Apply
+          timeoutInMinutes: 720
+          inputs:
+            notifyUsers: 'vaibhav.bajpai.devsecops@gmail.com'
+            approvers: 'vaibhav.bajpai.devsecops@gmail.com'
+            instructions: |
+                  Terraform execution plan has been generated successfully.
+
+                  Please verify the proposed infrastructure changes
+                  with the responsible technical team before approval.
+
+                  APPROVE: Allow the pipeline to proceed to Terraform Apply.
+                  REJECT: Stop the infrastructure deployment.
+            onTimeout: 'reject'
+########################################################
+# STAGE 5: TERRAFORM INFRASTRUCTURE DEPLOYMENT
+##########
+# Purpose:
+# Initialize Terraform, download the previously published
+# plan artifact and deploy the approved infrastructure.
+#
+# Deployment is restricted to the main branch and runs
+# only after successful manual approval.
+########################################################
+  - stage: Terraform_Apply
+    displayName: Terraform Apply to create Infra
+    dependsOn: Terraform_Manual_Approval
+    condition: and(succeeded(),eq(variables['Build.SourceBranch'],'refs/heads/main'))
+    jobs:
+      - job: Terraform_Apply_Job
+        displayName: 'Initialize and Apply Approved Plan'
+        steps:
+# Initialize Terraform backend before applying infrastructure
+        - task: TerraformTask@5
+          displayName: Terraform Init
+          inputs:
+            provider: 'azurerm'
+            command: 'init'
+            workingDirectory: '$(terraformWorkingDirectory)'
+            backendServiceArm: '$(azureServiceConnection)'
+            backendAzureRmResourceGroupName: '$(Backend_Resource_Group)'
+            backendAzureRmStorageAccountName: '$(Backend_Storage_Account)'
+            backendAzureRmContainerName: '$(Backend_Container_Name)'
+            backendAzureRmKey: '$(Backend_Key)'
+# Download the previously generated Terraform plan artifact
+        - task: DownloadPipelineArtifact@2
+          displayName: 'Download Terraform Plan Artifact'
+          inputs:
+            artifact: 'terraform-plan'
+            path: '$(Pipeline.Workspace)/terraform-plan'
+# Apply the approved Terraform execution plan to Azure
+        - task: TerraformTask@5
+          displayName: 'Apply Approved Terraform Plan'
+          inputs:
+            provider: 'azurerm'
+            command: 'apply'
+            workingDirectory: '$(terraformWorkingDirectory)'
+            commandOptions: '$(Pipeline.Workspace)/terraform-plan/tfplan'
+            environmentServiceNameAzureRM: '$(azureServiceConnection)'

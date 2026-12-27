@@ -1,0 +1,259 @@
+
+# pool: ALZ
+
+# trigger:
+#   branches:
+#     include:
+#       - main
+#       - feature/*
+
+stages:
+
+# =====================================================
+# STAGE 1: TERRAFORM INIT, FMT AND VALIDATE
+# =====================================================
+
+- stage: Terraform_INIT_FMT_Validate_wala_stage
+  displayName: IFV_stage
+
+  jobs:
+    - job: Terraform_INIT_FMT_Validate_wala_job
+      displayName: IFV_job
+
+      steps:
+
+        # Terraform Init
+        - task: TerraformTask@5
+          displayName: Terraform Init
+          inputs:
+            provider: 'azurerm'
+            command: 'init'
+            workingDirectory: '$(System.DefaultWorkingDirectory)/environment/dev'
+            backendServiceArm: 'serviceconnection_appreg'
+            backendAzureRmResourceGroupName: 'tfstate-rg'
+            backendAzureRmStorageAccountName: 'tfstatesa16dec'
+            backendAzureRmContainerName: 'tfstate-blob'
+            backendAzureRmKey: 'dev.terraform.tfstate'
+
+        # Terraform Fmt
+        - task: TerraformTask@5
+          displayName: Terraform Fmt
+          inputs:
+            provider: 'azurerm'
+            command: 'custom'
+            workingDirectory: '$(System.DefaultWorkingDirectory)/environment/dev'
+            outputTo: 'console'
+            customCommand: 'fmt'
+            commandOptions: '-check -recursive'
+            environmentServiceNameAzureRM: 'serviceconnection_appreg'
+
+        # Terraform Validate
+        - task: TerraformTask@5
+          displayName: Terraform Validate
+          inputs:
+            provider: 'azurerm'
+            command: 'validate'
+            workingDirectory: '$(System.DefaultWorkingDirectory)/environment/dev'
+
+
+# =====================================================
+# STAGE 2: TERRAFORM CODE SCANNER AND FINOPS
+# =====================================================
+
+- stage: Terraform_Code_Scanner_and_FinOps_wala_stage
+  displayName: SecandFin_stage
+  dependsOn:
+    - Terraform_INIT_FMT_Validate_wala_stage
+  condition: succeeded()
+
+  jobs:
+    - job: Terraform_Code_Scanner_and_FinOps_wala_job
+      displayName: SecandFin_job
+
+      steps:
+
+        # Terraform Init
+        - task: TerraformTask@5
+          displayName: Terraform Init
+          inputs:
+            provider: 'azurerm'
+            command: 'init'
+            workingDirectory: '$(System.DefaultWorkingDirectory)/environment/dev'
+            backendServiceArm: 'serviceconnection_appreg'
+            backendAzureRmResourceGroupName: 'tfstate-rg'
+            backendAzureRmStorageAccountName: 'tfstatesa16dec'
+            backendAzureRmContainerName: 'tfstate-blob'
+            backendAzureRmKey: 'dev.terraform.tfstate'
+
+        # TFLint
+        - task: PowerShell@2
+          displayName: Terraform TFLint
+          inputs:
+            targetType: 'inline'
+            script: |
+              tflint --init
+              tflint
+            workingDirectory: '$(System.DefaultWorkingDirectory)/environment/dev'
+
+        # tfsec
+        - task: PowerShell@2
+          displayName: Terraform Security Scan - tfsec
+          inputs:
+            targetType: 'inline'
+            script: |
+              tfsec .
+            workingDirectory: '$(System.DefaultWorkingDirectory)/environment/dev'
+
+        # Infracost
+        - task: PowerShell@2
+          displayName: 'Infracost Scan'
+          inputs:
+            targetType: 'inline'
+            script: |
+              infracost breakdown --path "$(System.DefaultWorkingDirectory)/environment/dev"
+          env:
+            INFRACOST_CLI_AUTHENTICATION_TOKEN: $(INFRACOST_CLI_AUTHENTICATION_TOKEN)
+
+
+# =====================================================
+# STAGE 3: TERRAFORM PLAN
+# =====================================================
+
+- stage: Terraform_Plan_wala_stage
+  displayName: Plan_stage
+  dependsOn:
+    - Terraform_INIT_FMT_Validate_wala_stage
+    - Terraform_Code_Scanner_and_FinOps_wala_stage
+  condition: succeeded()
+
+  jobs:
+    - job: Terraform_Plan_wala_job
+      displayName: Plan_job
+
+      steps:
+
+        # Terraform Init
+        - task: TerraformTask@5
+          displayName: Terraform Init
+          inputs:
+            provider: 'azurerm'
+            command: 'init'
+            workingDirectory: '$(System.DefaultWorkingDirectory)/environment/dev'
+            backendServiceArm: 'serviceconnection_appreg'
+            backendAzureRmResourceGroupName: 'tfstate-rg'
+            backendAzureRmStorageAccountName: 'tfstatesa16dec'
+            backendAzureRmContainerName: 'tfstate-blob'
+            backendAzureRmKey: 'dev.terraform.tfstate'
+
+        # Terraform Plan - Save Plan File
+        - task: TerraformTask@5
+          displayName: Terraform Plan
+          inputs:
+            provider: 'azurerm'
+            command: 'plan'
+            workingDirectory: '$(System.DefaultWorkingDirectory)/environment/dev'
+            commandOptions: '-out=tfplan'
+            environmentServiceNameAzureRM: 'serviceconnection_appreg'
+
+        # Publish Terraform Plan Artifact
+        - task: PublishPipelineArtifact@1
+          displayName: Publish Terraform Plan
+          inputs:
+            targetPath: '$(System.DefaultWorkingDirectory)/environment/dev/tfplan'
+            artifact: 'terraform-plan'
+            publishLocation: 'pipeline'
+
+
+# =====================================================
+# STAGE 4: TERRAFORM APPLY WITH MANUAL APPROVAL
+# =====================================================
+
+- stage: Terraform_Apply_wala_stage
+  displayName: Apply_stage
+
+  dependsOn:
+    - Terraform_Plan_wala_stage
+
+  # Apply ONLY from main branch
+  condition: and(
+    succeeded(),
+    eq(variables['Build.SourceBranch'], 'refs/heads/main')
+    )
+
+  jobs:
+
+    # -------------------------------------------------
+    # JOB 1: MANUAL APPROVAL
+    # -------------------------------------------------
+
+    - job: Manual_Approval
+      displayName: Wait for Manual Approval
+
+      pool: server
+
+      timeoutInMinutes: 1440
+
+      steps:
+        - task: ManualValidation@0
+          displayName: Approve Terraform Apply
+          timeoutInMinutes: 720
+
+          inputs:
+            notifyUsers: 'vaibhav.bajpai.devsecops@gmail.com'
+            instructions: |
+              Terraform Plan has completed successfully.
+
+              Please review the Terraform Plan before proceeding.
+
+              APPROVE: Continue with Terraform Apply.
+              REJECT: Stop Terraform deployment.
+
+            onTimeout: 'reject'
+
+
+    # -------------------------------------------------
+    # JOB 2: TERRAFORM APPLY
+    # -------------------------------------------------
+
+    - job: Terraform_Apply_wala_job
+      displayName: Terraform Apply
+
+      dependsOn:
+        - Manual_Approval
+
+      condition: succeeded()
+
+      pool: ALZ
+
+      steps:
+
+        # Download Approved Terraform Plan
+        - task: DownloadPipelineArtifact@2
+          displayName: Download Terraform Plan
+          inputs:
+            buildType: 'current'
+            artifactName: 'terraform-plan'
+            targetPath: '$(Pipeline.Workspace)/terraform-plan'
+
+        # Terraform Init
+        - task: TerraformTask@5
+          displayName: Terraform Init
+          inputs:
+            provider: 'azurerm'
+            command: 'init'
+            workingDirectory: '$(System.DefaultWorkingDirectory)/environment/dev'
+            backendServiceArm: 'serviceconnection_appreg'
+            backendAzureRmResourceGroupName: 'tfstate-rg'
+            backendAzureRmStorageAccountName: 'tfstatesa16dec'
+            backendAzureRmContainerName: 'tfstate-blob'
+            backendAzureRmKey: 'dev.terraform.tfstate'
+
+        # Terraform Apply using Approved Plan
+        - task: TerraformTask@5
+          displayName: Terraform Apply
+          inputs:
+            provider: 'azurerm'
+            command: 'apply'
+            workingDirectory: '$(System.DefaultWorkingDirectory)/environment/dev'
+            commandOptions: '$(Pipeline.Workspace)/terraform-plan/tfplan'
+            environmentServiceNameAzureRM: 'serviceconnection_appreg'
